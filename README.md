@@ -48,6 +48,7 @@ jobs:
 | `stage-templates` | `false` | Copies `*.cs.template` to `*.cs` before building, for projects whose real file is gitignored. The staged file is the committed placeholder — never a real secret, and enough only to prove the project compiles. **Cannot be combined with `publish`.** |
 | `publish` | `false` | On a **tag** push, publish and attach the binaries to a GitHub Release. Ordinary pushes still only build and test. |
 | `publish-projects` | *(none)* | Glob of the project(s) to publish. **Required** when `publish` is true — deliberately not defaulted, so a tag cannot silently ship the wrong executable. |
+| `publish-runs-on` | *(same as `runs-on`)* | Runner for the publish job. Set to `windows-latest` when a repo builds happily on Linux but the thing you ship is a Windows `.exe` — the apphost is produced for the runner's OS, so publishing on Linux yields no `.exe` at all. |
 
 ## Publishing
 
