@@ -49,6 +49,8 @@ jobs:
 | `publish` | `false` | On a **tag** push, publish and attach the binaries to a GitHub Release. Ordinary pushes still only build and test. |
 | `publish-projects` | *(none)* | Glob of the project(s) to publish. **Required** when `publish` is true — deliberately not defaulted, so a tag cannot silently ship the wrong executable. |
 | `publish-runs-on` | *(same as `runs-on`)* | Runner for the publish job. Set to `windows-latest` when a repo builds happily on Linux but the thing you ship is a Windows `.exe` — the apphost is produced for the runner's OS, so publishing on Linux yields no `.exe` at all. |
+| `publish-runtime` | *(runner default)* | RID to publish for, e.g. `win-x64`. Set here rather than in the csproj so build and test stay runtime-agnostic and keep running on the cheap Linux runner. |
+| `publish-self-contained` | `false` | Ship the .NET runtime inside the output, so the target machine needs nothing installed. Requires `publish-runtime`. Costs roughly 70–90 MB. |
 
 ## Publishing
 

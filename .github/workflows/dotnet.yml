@@ -61,6 +61,17 @@ on:
                       apphost is produced for the runner OS, so publishing on Linux yields no .exe.'
         type: string
         default: ''
+      publish-runtime:
+        description: 'RID to publish for, e.g. win-x64. Empty publishes for the runner default.
+                      Set here rather than in the csproj so build and test stay runtime-agnostic
+                      and keep running on the cheap Linux runner.'
+        type: string
+        default: ''
+      publish-self-contained:
+        description: 'Ship the .NET runtime inside the output so the target machine needs nothing
+                      installed. Requires publish-runtime. Costs roughly 70-90 MB.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -182,14 +193,26 @@ jobs:
         env:
           GLOB: ${{ inputs.publish-projects }}
           CONFIG: ${{ inputs.configuration }}
+          RID: ${{ inputs.publish-runtime }}
+          SELFCONTAINED: ${{ inputs.publish-self-contained }}
         run: |
           $projects = @(Get-ChildItem -Recurse -Path $env:GLOB -ErrorAction SilentlyContinue)
           if (-not $projects) { Write-Error "publish-projects matched nothing: $env:GLOB"; exit 1 }
+          if ($env:SELFCONTAINED -eq 'true' -and -not $env:RID) {
+            Write-Error 'publish-self-contained needs publish-runtime: a shipped runtime is always for a named RID.'
+            exit 1
+          }
+          # PublishSingleFile is deliberately NOT forced here. A web app serves its wwwroot from
+          # disk, and collapsing that into one file is a good way to ship a console that 404s.
+          # A project that wants single-file says so in its own csproj.
+          $extra = @()
+          if ($env:RID) { $extra += @('--runtime', $env:RID) }
+          if ($env:SELFCONTAINED -eq 'true') { $extra += '--self-contained' } elseif ($env:RID) { $extra += '--no-self-contained' }
           New-Item -ItemType Directory -Force out | Out-Null
           foreach ($p in $projects) {
             $name = [IO.Path]::GetFileNameWithoutExtension($p.Name)
-            Write-Host "::group::publish $name"
-            dotnet publish $p.FullName --configuration $env:CONFIG --output "out/$name"
+            Write-Host "::group::publish $name $($extra -join ' ')"
+            dotnet publish $p.FullName --configuration $env:CONFIG --output "out/$name" @extra
             if ($LASTEXITCODE -ne 0) { Write-Host '::endgroup::'; Write-Error "Publish failed: $($p.Name)"; exit 1 }
             Write-Host '::endgroup::'
           }
