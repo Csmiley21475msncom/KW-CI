@@ -1,0 +1,114 @@
+name: KW .NET build and test
+
+# One engine, called by a small per-repo caller. Adding a repo to CI is a caller file and no change
+# here. See README.md for why this repo is public and what the inputs mean.
+#
+# Written against what the KW repos actually are, not an idealised .NET layout:
+#   - NONE of them have a .sln, only loose .csproj, so projects are discovered rather than assumed.
+#   - Most target a -windows TFM (WinForms, or just pinned that way), so the runner is an input and
+#     defaults to windows-latest. Picking ubuntu by default would red most of the estate.
+#   - Target versions run 8, 9 and 10 across the estate, so the SDK version is an input too.
+#   - Some projects need a gitignored file staged before they compile (licence pepper). That is what
+#     stage-templates is for.
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'Runner. windows-latest is required for any -windows TFM.'
+        type: string
+        default: 'windows-latest'
+      dotnet-version:
+        description: 'SDK version(s) for actions/setup-dotnet. Multi-line for several.'
+        type: string
+        default: '8.0.x'
+      configuration:
+        type: string
+        default: 'Release'
+      projects:
+        description: 'Glob of projects to build. Empty discovers every .csproj in the repo.'
+        type: string
+        default: ''
+      run-tests:
+        description: 'Run discovered test projects. Off for repos that have none.'
+        type: boolean
+        default: true
+      warnaserror:
+        description: 'Treat warnings as errors. Opt in per repo once that repo is clean.'
+        type: boolean
+        default: false
+      stage-templates:
+        description: 'Copy every *.cs.template beside itself as *.cs before building. Lets a repo
+                      whose real file is gitignored (licence pepper) still prove it compiles.'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Build.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      # A placeholder, never a real secret: enough to compile, not enough to mint a licence.
+      - name: Stage gitignored templates
+        if: inputs.stage-templates
+        shell: pwsh
+        run: |
+          $n = 0
+          Get-ChildItem -Recurse -Filter *.cs.template | ForEach-Object {
+            $target = $_.FullName -replace '\.template$',''
+            if (-not (Test-Path $target)) { Copy-Item $_.FullName $target; $n++; Write-Host "staged $([IO.Path]::GetFileName($target))" }
+          }
+          Write-Host "$n placeholder file(s) staged. This build cannot produce a licensed artifact."
+
+      - name: Build
+        shell: pwsh
+        env:
+          GLOB: ${{ inputs.projects }}
+          CONFIG: ${{ inputs.configuration }}
+          WAE: ${{ inputs.warnaserror }}
+        run: |
+          $projects = if ($env:GLOB) { Get-ChildItem -Recurse -Path $env:GLOB } else { Get-ChildItem -Recurse -Filter *.csproj }
+          if (-not $projects) { Write-Error 'No .csproj found. Check the projects input.'; exit 1 }
+          $extra = if ($env:WAE -eq 'true') { '-warnaserror' } else { '' }
+          Write-Host "Building $($projects.Count) project(s) in $env:CONFIG"
+          foreach ($p in $projects) {
+            Write-Host "::group::$($p.Name)"
+            dotnet build $p.FullName --configuration $env:CONFIG $extra
+            if ($LASTEXITCODE -ne 0) { Write-Host '::endgroup::'; Write-Error "Build failed: $($p.Name)"; exit 1 }
+            Write-Host '::endgroup::'
+          }
+
+      - name: Test
+        if: inputs.run-tests
+        shell: pwsh
+        env:
+          CONFIG: ${{ inputs.configuration }}
+        run: |
+          # A project is a test project because it references a test SDK, not because of its name.
+          $tests = Get-ChildItem -Recurse -Filter *.csproj |
+            Where-Object { (Get-Content $_.FullName -Raw) -match 'Microsoft\.NET\.Test\.Sdk|xunit|nunit|MSTest' }
+          if (-not $tests) { Write-Host 'No test projects in this repo; nothing to run.'; exit 0 }
+          Write-Host "Running $($tests.Count) test project(s)"
+          foreach ($t in $tests) {
+            dotnet test $t.FullName --configuration $env:CONFIG --no-build --logger 'console;verbosity=normal'
+            if ($LASTEXITCODE -ne 0) { Write-Error "Tests failed: $($t.Name)"; exit 1 }
+          }
