@@ -39,9 +39,22 @@ on:
         default: false
       stage-templates:
         description: 'Copy every *.cs.template beside itself as *.cs before building. Lets a repo
-                      whose real file is gitignored (licence pepper) still prove it compiles.'
+                      whose real file is gitignored (licence pepper) still prove it compiles.
+                      MUTUALLY EXCLUSIVE with publish - see the publish job.'
         type: boolean
         default: false
+      publish:
+        description: 'On a TAG push, publish the app and attach the binaries to a GitHub Release,
+                      so what ships comes from a clean checkout rather than a developer machine.
+                      Ordinary pushes only build and test. Requires publish-projects, and the
+                      CALLER must grant permissions.contents: write.'
+        type: boolean
+        default: false
+      publish-projects:
+        description: 'Glob of the project(s) to publish. Required when publish is true - deliberately
+                      not defaulted, so a tag cannot silently ship the wrong executable.'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -112,3 +125,92 @@ jobs:
             dotnet test $t.FullName --configuration $env:CONFIG --no-build --logger 'console;verbosity=normal'
             if ($LASTEXITCODE -ne 0) { Write-Error "Tests failed: $($t.Name)"; exit 1 }
           }
+
+  # ---------------------------------------------------------------------------------------------
+  # Publish runs ONLY on a tag, and only when the caller asks. The point is that what ships came
+  # from a clean checkout and a known SDK, not from whatever happened to be on a developer machine.
+  # Artifacts are deliberately not used: the account's artifact storage is shared and full, and a
+  # self-contained single-file exe is ~90 MB. A Release asset is permanent, versioned and free of
+  # that quota.
+  # ---------------------------------------------------------------------------------------------
+  publish:
+    name: Publish and release
+    needs: build
+    if: inputs.publish && startsWith(github.ref, 'refs/tags/')
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    permissions:
+      contents: write        # create the Release and upload assets. The CALLER must grant this too.
+
+    steps:
+      # The interlock. A repo that only compiles with staged placeholder secrets must never produce
+      # a shippable binary: the pepper baked into it would be fake, so minted licences would not
+      # validate against it - and a forged one might. Licensed builds are a deliberate local act.
+      - name: Refuse to publish a placeholder build
+        if: inputs.stage-templates
+        shell: pwsh
+        run: |
+          Write-Host '::error::This repo compiles only by staging placeholder secrets (stage-templates: true).'
+          Write-Host '::error::Publishing it would produce an executable carrying a FAKE pepper or credential,'
+          Write-Host '::error::indistinguishable from a real build. Refusing.'
+          Write-Host '::error::Build licensed releases deliberately, on a machine holding the real secret.'
+          exit 1
+
+      - name: Require an explicit project to publish
+        if: inputs.publish-projects == ''
+        shell: pwsh
+        run: |
+          Write-Host '::error::publish is true but publish-projects is empty.'
+          Write-Host '::error::Name the project to publish - a tag must never guess which executable ships.'
+          exit 1
+
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GLOB: ${{ inputs.publish-projects }}
+          CONFIG: ${{ inputs.configuration }}
+        run: |
+          $projects = @(Get-ChildItem -Recurse -Path $env:GLOB -ErrorAction SilentlyContinue)
+          if (-not $projects) { Write-Error "publish-projects matched nothing: $env:GLOB"; exit 1 }
+          New-Item -ItemType Directory -Force out | Out-Null
+          foreach ($p in $projects) {
+            $name = [IO.Path]::GetFileNameWithoutExtension($p.Name)
+            Write-Host "::group::publish $name"
+            dotnet publish $p.FullName --configuration $env:CONFIG --output "out/$name"
+            if ($LASTEXITCODE -ne 0) { Write-Host '::endgroup::'; Write-Error "Publish failed: $($p.Name)"; exit 1 }
+            Write-Host '::endgroup::'
+          }
+          # Self-contained single-file builds leave one exe plus loose runtime files; zip each
+          # project's folder so a Release asset is one download that still works.
+          Get-ChildItem out -Directory | ForEach-Object {
+            Compress-Archive -Path "$($_.FullName)/*" -DestinationPath "out/$($_.Name).zip" -Force
+            Write-Host ("packaged {0}.zip ({1:N1} MB)" -f $_.Name, ((Get-Item "out/$($_.Name).zip").Length/1MB))
+          }
+
+      - name: Attach to the Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $assets = @(Get-ChildItem out -Filter *.zip)
+          if (-not $assets) { Write-Error 'Nothing was packaged.'; exit 1 }
+          $notes = @"
+          Built by CI from a clean checkout of ``$env:TAG`` on $($env:RUNNER_OS), .NET ${{ inputs.dotnet-version }}.
+
+          Not a licensed build: this repo embeds no build-time secret, so nothing here was staged from a placeholder.
+          "@
+          if (gh release view $env:TAG 2>$null) {
+            gh release upload $env:TAG @($assets.FullName) --clobber
+          } else {
+            gh release create $env:TAG @($assets.FullName) --title $env:TAG --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) { Write-Error 'Could not create or update the Release.'; exit 1 }
+          Write-Host "Attached $($assets.Count) asset(s) to release $env:TAG"
